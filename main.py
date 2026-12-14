@@ -145,17 +145,17 @@ def extract_image_urls(payload: Dict[str, Any]) -> List[str]:
     origin = secure.get("origin") or secure.get("value")
     if isinstance(origin, str):
         if origin.startswith("List(") or origin.startswith("["):
-            urls.extend(re.findall(r"https?://[^\s,\]'\"]+", origin))
+            urls.extend(re.findall(r"https?://[^\s,\]\)'\"}>]+", origin))
         elif origin.startswith("http"):
             urls.append(origin)
     elif isinstance(origin, dict) and "secureUrls" in origin:
         raw = str(origin["secureUrls"])
-        urls.extend(re.findall(r"https?://[^\s,\]'\"]+", raw))
+        urls.extend(re.findall(r"https?://[^\s,\]\)'\"}>]+", raw))
 
     # 2) 기타 파라미터 내 URL 폴백
     if not urls:
         raw_params = json.dumps(action.get("params") or {}, ensure_ascii=False)
-        urls.extend(re.findall(r"https?://[^\s,\]'\"]+", raw_params))
+        urls.extend(re.findall(r"https?://[^\s,\]\)'\"}>]+", raw_params))
 
     return list(dict.fromkeys(urls))
 
@@ -224,7 +224,7 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
         image_bytes_list: List[Tuple[bytes, str]] = []
         drive_links: List[str] = []
 
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
             for idx, url in enumerate(image_urls, start=1):
                 resp = await client.get(url)
                 resp.raise_for_status()
