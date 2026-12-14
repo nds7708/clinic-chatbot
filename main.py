@@ -137,11 +137,11 @@ def get_mapped_student(sheets_service, bot_user_key: str) -> Optional[Tuple[str,
 def extract_image_urls(payload: Dict[str, Any]) -> List[str]:
     """카카오 스킬 페이로드(보안전송 플러그인 또는 일반 파라미터)에서 이미지 URL을 추출합니다."""
     urls: List[str] = []
-    action = payload.get("action", {})
-    detail_params = action.get("detailParams", {})
+    action = payload.get("action") or {}
+    detail_params = action.get("detailParams") or {}
 
     # 1) 이미지 보안전송 플러그인 (secureimage)
-    secure = detail_params.get("secureimage", {})
+    secure = detail_params.get("secureimage") or {}
     origin = secure.get("origin") or secure.get("value")
     if isinstance(origin, str):
         if origin.startswith("List(") or origin.startswith("["):
@@ -154,7 +154,7 @@ def extract_image_urls(payload: Dict[str, Any]) -> List[str]:
 
     # 2) 기타 파라미터 내 URL 폴백
     if not urls:
-        raw_params = json.dumps(action.get("params", {}), ensure_ascii=False)
+        raw_params = json.dumps(action.get("params") or {}, ensure_ascii=False)
         urls.extend(re.findall(r"https?://[^\s,\]'\"]+", raw_params))
 
     return list(dict.fromkeys(urls))
@@ -195,10 +195,10 @@ def analyze_submission_with_gemini(
 
 async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> None:
     """5초 콜백 백그라운드 작업: 이미지 저장 → Gemini 분석 → 시트 체크 → 로그 기록 → 콜백 응답"""
-    user_req = payload.get("userRequest", {})
-    bot_user_key = user_req.get("user", {}).get("id", "")
-    utterance = user_req.get("utterance", "")
-    callback_url = user_req.get("callbackUrl", "")
+    user_req = payload.get("userRequest") or {}
+    bot_user_key = (user_req.get("user") or {}).get("id") or ""
+    utterance = user_req.get("utterance") or ""
+    callback_url = user_req.get("callbackUrl") or ""
     now_kst = datetime.now(KST)
 
     try:
@@ -337,15 +337,16 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
 async def skill_register(request: Request):
     """학생 최초 등록: 이름(또는 이름+반)으로 '반별 학생기록'에서 학생을 찾아 매핑합니다."""
     payload = await request.json()
-    user_req = payload.get("userRequest", {})
-    bot_user_key = user_req.get("user", {}).get("id", "")
-    action_params = payload.get("action", {}).get("params", {})
+    user_req = payload.get("userRequest") or {}
+    bot_user_key = (user_req.get("user") or {}).get("id") or ""
+    action_params = (payload.get("action") or {}).get("params") or {}
 
     raw_name = (
         action_params.get("student_name")
-        or user_req.get("utterance", "")
+        or user_req.get("utterance")
+        or ""
     ).strip()
-    raw_class = action_params.get("class_name", "").strip() or None
+    raw_class = (action_params.get("class_name") or "").strip() or None
 
     if not raw_name:
         return kakao_simple_text("시트에 등록된 본인 이름(예: 김민서EH)을 정확히 입력해 주세요.")
@@ -383,9 +384,9 @@ async def skill_register(request: Request):
 async def skill_submit(request: Request, background_tasks: BackgroundTasks):
     """과제/오답 사진 제출: 5초 타임아웃 방지를 위해 즉시 useCallback 응답 후 백그라운드 처리합니다."""
     payload = await request.json()
-    utterance = payload.get("userRequest", {}).get("utterance", "")
-    client_extra = payload.get("action", {}).get("clientExtra", {})
-    hint_type = client_extra.get("type", "")
+    utterance = (payload.get("userRequest") or {}).get("utterance") or ""
+    client_extra = (payload.get("action") or {}).get("clientExtra") or {}
+    hint_type = client_extra.get("type") or ""
     if not hint_type:
         if "오답" in utterance:
             hint_type = "오답"
