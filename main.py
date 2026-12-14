@@ -164,9 +164,11 @@ def analyze_submission_with_gemini(
     image_bytes_list: List[Tuple[bytes, str]], utterance: str, hint_type: str
 ) -> Dict[str, str]:
     """Gemini API로 제출 사진과 발화를 분석해 구분(과제/오답)과 메모를 추출합니다."""
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    parts: List[Any] = [
-        f"""당신은 수학 클리닉 선생님의 과제·오답 확인 조교입니다.
+    fallback_cat = "오답" if "오답" in (hint_type + utterance) else "과제"
+    try:
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        parts: List[Any] = [
+            f"""당신은 수학 클리닉 선생님의 과제·오답 확인 조교입니다.
 학생이 보낸 사진과 메시지({utterance})를 보고 아래 JSON 형식으로만 답하세요.
 버튼 힌트: {hint_type or '없음'}
 
@@ -177,19 +179,18 @@ def analyze_submission_with_gemini(
 
 반드시 순수 JSON만 출력:
 {{"category": "과제", "status": "O", "memo": "..."}}"""
-    ]
-    for img_bytes, mime_type in image_bytes_list[:3]:
-        parts.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
+        ]
+        for img_bytes, mime_type in image_bytes_list[:3]:
+            parts.append(types.Part.from_bytes(data=img_bytes, mime_type=mime_type))
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=parts,
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
-    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=parts,
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        )
         return json.loads(response.text)
-    except Exception:
-        fallback_cat = "오답" if "오답" in (hint_type + utterance) else "과제"
+    except Exception as ai_err:
+        print(f"Gemini analysis warning: {ai_err}")
         return {"category": fallback_cat, "status": "O", "memo": "자동 접수 완료"}
 
 
