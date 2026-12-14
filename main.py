@@ -233,17 +233,22 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
                 image_bytes_list.append((resp.content, mime_type))
 
                 filename = f"{now_kst.strftime('%Y%m%d_%H%M%S')}_{class_name}_{student_name}_{idx}.{ext}"
-                media = MediaIoBaseUpload(BytesIO(resp.content), mimetype=mime_type, resumable=False)
-                uploaded = (
-                    drive_service.files()
-                    .create(
-                        body={"name": filename, "parents": [DRIVE_FOLDER_ID]},
-                        media_body=media,
-                        fields="id, webViewLink",
+                try:
+                    media = MediaIoBaseUpload(BytesIO(resp.content), mimetype=mime_type, resumable=False)
+                    uploaded = (
+                        drive_service.files()
+                        .create(
+                            body={"name": filename, "parents": [DRIVE_FOLDER_ID]},
+                            media_body=media,
+                            fields="id, webViewLink",
+                            supportsAllDrives=True,
+                        )
+                        .execute()
                     )
-                    .execute()
-                )
-                drive_links.append(uploaded.get("webViewLink", ""))
+                    drive_links.append(uploaded.get("webViewLink", ""))
+                except Exception as drive_err:
+                    print(f"Drive upload warning: {drive_err}")
+                    drive_links.append("드라이브 저장 제한(서비스계정 용량)")
 
         # 2) Gemini API로 사진 판독
         analysis = analyze_submission_with_gemini(image_bytes_list, utterance, hint_type)
@@ -327,6 +332,7 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
         )
 
     except Exception as e:
+        print(f"Process submission error: {type(e).__name__}: {e}")
         await send_callback(
             callback_url,
             f"처리 중 오류가 발생했습니다. 선생님께 문의해 주세요. ({type(e).__name__})",
