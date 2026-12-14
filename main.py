@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -24,6 +25,7 @@ SPREADSHEET_ID = os.environ.get(
 DRIVE_FOLDER_ID = os.environ.get(
     "DRIVE_FOLDER_ID", "19g8tnVaeA6ZH06ilhap0g8i9Pes9KDlY"
 )
+DRIVE_UPLOAD_WEBHOOK_URL = os.environ.get("DRIVE_UPLOAD_WEBHOOK_URL", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GOOGLE_CREDENTIALS_JSON = os.environ.get("GOOGLE_CREDENTIALS_JSON", "")
 GOOGLE_CREDENTIALS_FILE = os.environ.get("GOOGLE_CREDENTIALS_FILE", "service_account.json")
@@ -234,22 +236,41 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
                 image_bytes_list.append((resp.content, mime_type))
 
                 filename = f"{now_kst.strftime('%Y%m%d_%H%M%S')}_{class_name}_{student_name}_{idx}.{ext}"
-                try:
-                    media = MediaIoBaseUpload(BytesIO(resp.content), mimetype=mime_type, resumable=False)
-                    uploaded = (
-                        drive_service.files()
-                        .create(
-                            body={"name": filename, "parents": [DRIVE_FOLDER_ID]},
-                            media_body=media,
-                            fields="id, webViewLink",
-                            supportsAllDrives=True,
+                saved_url = ""
+                if DRIVE_UPLOAD_WEBHOOK_URL:
+                    try:
+                        hook_resp = await client.post(
+                            DRIVE_UPLOAD_WEBHOOK_URL,
+                            json={
+                                "filename": filename,
+                                "mimeType": mime_type,
+                                "base64": base64.b64encode(resp.content).decode("utf-8"),
+                            },
                         )
-                        .execute()
-                    )
-                    drive_links.append(uploaded.get("webViewLink", ""))
-                except Exception as drive_err:
-                    print(f"Drive upload warning: {drive_err}")
-                    drive_links.append("드라이브 저장 제한(서비스계정 용량)")
+                        hook_data = hook_resp.json()
+                        if hook_data.get("ok") and hook_data.get("url"):
+                            saved_url = hook_data["url"]
+                            drive_links.append(saved_url)
+                    except Exception as hook_err:
+                        print(f"Apps Script upload warning: {hook_err}")
+
+                if not saved_url:
+                    try:
+                        media = MediaIoBaseUpload(BytesIO(resp.content), mimetype=mime_type, resumable=False)
+                        uploaded = (
+                            drive_service.files()
+                            .create(
+                                body={"name": filename, "parents": [DRIVE_FOLDER_ID]},
+                                media_body=media,
+                                fields="id, webViewLink",
+                                supportsAllDrives=True,
+                            )
+                            .execute()
+                        )
+                        drive_links.append(uploaded.get("webViewLink", ""))
+                    except Exception as drive_err:
+                        print(f"Drive upload warning: {drive_err}")
+                        drive_links.append("드라이브 저장 제한(서비스계정 용량)")
 
         # 2) Gemini API로 사진 판독
         analysis = analyze_submission_with_gemini(image_bytes_list, utterance, hint_type)
