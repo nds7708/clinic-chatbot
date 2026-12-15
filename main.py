@@ -13,6 +13,7 @@ from google.genai import types
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
+from PIL import Image, ImageOps
 
 app = FastAPI(title="클리닉 과제·오답 자동 체크 챗봇 서버")
 
@@ -34,6 +35,28 @@ SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive.file",
 ]
+
+
+def images_to_pdf_bytes(image_bytes_list: List[Tuple[bytes, str]]) -> bytes:
+    """여러 장의 이미지를 방향 보정 후 하나의 PDF 파일(bytes)로 합칩니다."""
+    pil_images: List[Image.Image] = []
+    for img_bytes, _ in image_bytes_list:
+        im = Image.open(BytesIO(img_bytes))
+        im = ImageOps.exif_transpose(im)
+        if im.mode in ("RGBA", "LA", "P"):
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            if im.mode == "P":
+                im = im.convert("RGBA")
+            bg.paste(im, mask=im.split()[-1] if "A" in im.mode else None)
+            im = bg
+        elif im.mode != "RGB":
+            im = im.convert("RGB")
+        pil_images.append(im)
+
+    pdf_buf = BytesIO()
+    first, rest = pil_images[0], pil_images[1:]
+    first.save(pdf_buf, format="PDF", resolution=150.0, save_all=True, append_images=rest)
+    return pdf_buf.getvalue()
 
 
 def get_google_services():
@@ -223,54 +246,18 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
             )
             return
 
-        # 1) 카카오 이미지 URL(10분 만료) 즉시 다운로드 & Google Drive 업로드
+        # 1) 카카오 이미지 URL(10분 만료) 즉시 다운로드
         image_bytes_list: List[Tuple[bytes, str]] = []
-        drive_links: List[str] = []
+        image_exts: List[str] = []
 
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            for idx, url in enumerate(image_urls, start=1):
+            for url in image_urls:
                 resp = await client.get(url)
                 resp.raise_for_status()
                 mime_type = resp.headers.get("content-type", "image/jpeg").split(";")[0]
                 ext = "png" if "png" in mime_type else "jpg"
                 image_bytes_list.append((resp.content, mime_type))
-
-                filename = f"{now_kst.strftime('%Y%m%d_%H%M%S')}_{class_name}_{student_name}_{idx}.{ext}"
-                saved_url = ""
-                if DRIVE_UPLOAD_WEBHOOK_URL:
-                    try:
-                        hook_resp = await client.post(
-                            DRIVE_UPLOAD_WEBHOOK_URL,
-                            json={
-                                "filename": filename,
-                                "mimeType": mime_type,
-                                "base64": base64.b64encode(resp.content).decode("utf-8"),
-                            },
-                        )
-                        hook_data = hook_resp.json()
-                        if hook_data.get("ok") and hook_data.get("url"):
-                            saved_url = hook_data["url"]
-                            drive_links.append(saved_url)
-                    except Exception as hook_err:
-                        print(f"Apps Script upload warning: {hook_err}")
-
-                if not saved_url:
-                    try:
-                        media = MediaIoBaseUpload(BytesIO(resp.content), mimetype=mime_type, resumable=False)
-                        uploaded = (
-                            drive_service.files()
-                            .create(
-                                body={"name": filename, "parents": [DRIVE_FOLDER_ID]},
-                                media_body=media,
-                                fields="id, webViewLink",
-                                supportsAllDrives=True,
-                            )
-                            .execute()
-                        )
-                        drive_links.append(uploaded.get("webViewLink", ""))
-                    except Exception as drive_err:
-                        print(f"Drive upload warning: {drive_err}")
-                        drive_links.append("드라이브 저장 제한(서비스계정 용량)")
+                image_exts.append(ext)
 
         # 2) Gemini API로 사진 판독
         analysis = analyze_submission_with_gemini(image_bytes_list, utterance, hint_type)
@@ -304,10 +291,11 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
                 break
 
         matched_date_label = ""
+        best_date = None
         if class_header_row_idx is not None and student_row_idx is not None:
             date_row = sheet_data[class_header_row_idx]
             best_col = None
-            best_date = None
+
             today_date = now_kst.date()
 
             for c_idx in range(3, len(date_row)):
@@ -330,6 +318,50 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
                     body={"values": [[status_mark]]},
                 ).execute()
 
+        # 3-1) 여러 장의 사진을 하나의 PDF로 합쳐 Google Drive 업로드 (예: "12월 13일 남동성 학생 오답.pdf")
+        target_date = best_date if best_date is not None else now_kst.date()
+        date_ko = f"{target_date.month}월 {target_date.day}일"
+        filename = f"{date_ko} {student_name} 학생 {category}.pdf"
+        pdf_bytes = images_to_pdf_bytes(image_bytes_list)
+        drive_links: List[str] = []
+
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+            saved_url = ""
+            if DRIVE_UPLOAD_WEBHOOK_URL:
+                try:
+                    hook_resp = await client.post(
+                        DRIVE_UPLOAD_WEBHOOK_URL,
+                        json={
+                            "filename": filename,
+                            "mimeType": "application/pdf",
+                            "base64": base64.b64encode(pdf_bytes).decode("utf-8"),
+                        },
+                    )
+                    hook_data = hook_resp.json()
+                    if hook_data.get("ok") and hook_data.get("url"):
+                        saved_url = hook_data["url"]
+                        drive_links.append(saved_url)
+                except Exception as hook_err:
+                    print(f"Apps Script upload warning: {hook_err}")
+
+            if not saved_url:
+                try:
+                    media = MediaIoBaseUpload(BytesIO(pdf_bytes), mimetype="application/pdf", resumable=False)
+                    uploaded = (
+                        drive_service.files()
+                        .create(
+                            body={"name": filename, "parents": [DRIVE_FOLDER_ID]},
+                            media_body=media,
+                            fields="id, webViewLink",
+                            supportsAllDrives=True,
+                        )
+                        .execute()
+                    )
+                    drive_links.append(uploaded.get("webViewLink", ""))
+                except Exception as drive_err:
+                    print(f"Drive upload warning: {drive_err}")
+                    drive_links.append("드라이브 저장 제한(서비스계정 용량)")
+
         # 4) '챗봇_제출로그' 탭에 기록 추가
         log_row = [
             now_kst.strftime("%Y-%m-%d %H:%M:%S"),
@@ -347,10 +379,9 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
             body={"values": [log_row]},
         ).execute()
 
-        date_msg = f" ({matched_date_label} 칸)" if matched_date_label else ""
         await send_callback(
             callback_url,
-            f"{student_name} 학생({class_name}), [{category}] 제출이 확인되어 시트{date_msg}에 '{status_mark}'로 기록되었습니다!",
+            f"{student_name} 학생({class_name}), [{category}] 제출이 완료되었습니다! 수고했어요.",
         )
 
     except Exception as e:
@@ -426,7 +457,7 @@ async def skill_submit(request: Request, background_tasks: BackgroundTasks):
         "version": "2.0",
         "useCallback": True,
         "data": {
-            "text": "사진을 확인하고 시트에 기록 중입니다. 잠시만 기다려 주세요!"
+            "text": "사진을 확인하고 있습니다. 잠시만 기다려 주세요!"
         },
     }
 
