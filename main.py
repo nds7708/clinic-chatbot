@@ -36,10 +36,17 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive.file",
 ]
 
-DEFAULT_QUICK_REPLIES = [
+# 등록 완료된 학생용 버튼 ('학생 등록' 제외)
+REGISTERED_QUICK_REPLIES = [
     {"label": "과제 제출", "action": "message", "messageText": "과제 제출"},
     {"label": "오답 제출", "action": "message", "messageText": "오답 제출"},
+]
+
+# 미등록 학생용 버튼 ('학생 등록' 포함)
+UNREGISTERED_QUICK_REPLIES = [
     {"label": "학생 등록", "action": "message", "messageText": "학생 등록"},
+    {"label": "과제 제출", "action": "message", "messageText": "과제 제출"},
+    {"label": "오답 제출", "action": "message", "messageText": "오답 제출"},
 ]
 
 
@@ -114,22 +121,22 @@ def parse_header_date(text: str, today: datetime) -> Optional[datetime.date]:
     return None
 
 
-def kakao_simple_text(text: str) -> Dict[str, Any]:
+def kakao_simple_text(text: str, registered: bool = True) -> Dict[str, Any]:
     return {
         "version": "2.0",
         "template": {
             "outputs": [{"simpleText": {"text": text}}],
-            "quickReplies": DEFAULT_QUICK_REPLIES,
+            "quickReplies": REGISTERED_QUICK_REPLIES if registered else UNREGISTERED_QUICK_REPLIES,
         },
     }
 
 
-async def send_callback(callback_url: str, text: str) -> None:
+async def send_callback(callback_url: str, text: str, registered: bool = True) -> None:
     """카카오 오픈빌더 callbackUrl로 최종 응답 메시지를 비동기 전송합니다."""
     if not callback_url:
         return
     async with httpx.AsyncClient(timeout=10.0) as client:
-        await client.post(callback_url, json=kakao_simple_text(text))
+        await client.post(callback_url, json=kakao_simple_text(text, registered=registered))
 
 
 def find_student_in_records(
@@ -241,6 +248,7 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
             await send_callback(
                 callback_url,
                 "아직 학생 등록이 되어 있지 않아요.\n[학생 등록] 버튼을 눌러 이름과 반을 먼저 등록해 주세요!",
+                registered=False,
             )
             return
 
@@ -250,6 +258,7 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
             await send_callback(
                 callback_url,
                 f"{student_name} 학생, 사진이 확인되지 않았습니다. 다시 사진과 함께 제출해 주세요.",
+                registered=True,
             )
             return
 
@@ -389,6 +398,7 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
         await send_callback(
             callback_url,
             f"{student_name} 학생({class_name}), [{category}] 제출이 완료되었습니다! 수고했어요.",
+            registered=True,
         )
 
     except Exception as e:
@@ -396,6 +406,7 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
         await send_callback(
             callback_url,
             f"처리 중 오류가 발생했습니다. 선생님께 문의해 주세요. ({type(e).__name__})",
+            registered=True,
         )
 
 
@@ -407,6 +418,17 @@ async def skill_register(request: Request):
     bot_user_key = (user_req.get("user") or {}).get("id") or ""
     action_params = (payload.get("action") or {}).get("params") or {}
 
+    sheets_service, _ = get_google_services()
+
+    # 이미 등록된 학생이면 중복 등록을 막고 '과제 제출', '오답 제출' 버튼만 표시
+    existing = get_mapped_student(sheets_service, bot_user_key)
+    if existing:
+        existing_name, existing_class = existing
+        return kakao_simple_text(
+            f"이미 {existing_name} 학생({existing_class})으로 등록되어 있습니다!\n아래 [과제 제출] 또는 [오답 제출]을 이용해 주세요.",
+            registered=True,
+        )
+
     raw_name = (
         action_params.get("student_name")
         or user_req.get("utterance")
@@ -415,9 +437,11 @@ async def skill_register(request: Request):
     raw_class = (action_params.get("class_name") or "").strip() or None
 
     if not raw_name:
-        return kakao_simple_text("시트에 등록된 본인 이름(예: 김민서EH)을 정확히 입력해 주세요.")
+        return kakao_simple_text(
+            "시트에 등록된 본인 이름(예: 김민서EH)을 정확히 입력해 주세요.",
+            registered=False,
+        )
 
-    sheets_service, _ = get_google_services()
     sheet_data = (
         sheets_service.spreadsheets()
         .values()
@@ -429,7 +453,8 @@ async def skill_register(request: Request):
     found = find_student_in_records(sheet_data, raw_name, raw_class)
     if not found:
         return kakao_simple_text(
-            f"'{raw_name}' 학생을 명단에서 찾지 못했습니다.\n시트에 적힌 정확한 이름(예: 김민서EH)으로 다시 입력해 주세요."
+            f"'{raw_name}' 학생을 명단에서 찾지 못했습니다.\n시트에 적힌 정확한 이름(예: 김민서EH)으로 다시 입력해 주세요.",
+            registered=False,
         )
 
     found_class, _ = found
@@ -442,7 +467,8 @@ async def skill_register(request: Request):
     ).execute()
 
     return kakao_simple_text(
-        f"{raw_name} 학생({found_class}) 등록이 완료되었습니다!\n이제 [과제 제출] 또는 [오답 제출]을 이용해 사진을 보내주세요."
+        f"{raw_name} 학생({found_class}) 등록이 완료되었습니다!\n이제 [과제 제출] 또는 [오답 제출]을 이용해 사진을 보내주세요.",
+        registered=True,
     )
 
 
