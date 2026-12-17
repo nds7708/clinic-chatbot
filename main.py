@@ -36,6 +36,12 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive.file",
 ]
 
+DEFAULT_QUICK_REPLIES = [
+    {"label": "과제 제출", "action": "message", "messageText": "과제 제출"},
+    {"label": "오답 제출", "action": "message", "messageText": "오답 제출"},
+    {"label": "학생 등록", "action": "message", "messageText": "학생 등록"},
+]
+
 
 def images_to_pdf_bytes(image_bytes_list: List[Tuple[bytes, str]]) -> bytes:
     """여러 장의 이미지를 방향 보정 후 하나의 PDF 파일(bytes)로 합칩니다."""
@@ -112,7 +118,8 @@ def kakao_simple_text(text: str) -> Dict[str, Any]:
     return {
         "version": "2.0",
         "template": {
-            "outputs": [{"simpleText": {"text": text}}]
+            "outputs": [{"simpleText": {"text": text}}],
+            "quickReplies": DEFAULT_QUICK_REPLIES,
         },
     }
 
