@@ -227,6 +227,16 @@ def classes_of_student(
     return list(dict.fromkeys(classes))
 
 
+def has_left_class(students: List[Dict[str, str]], student_name: str, class_name: str) -> bool:
+    """등록할 때의 반 명단에 이제 이 학생이 없는지(반 이동·퇴원) 확인합니다.
+
+    명단을 읽지 못해 비어 있으면 등록을 풀지 않습니다.
+    """
+    return bool(students) and not any(
+        s["name"] == student_name and s["class_name"] == class_name for s in students
+    )
+
+
 def is_name_taken(
     mapping_rows: List[List[str]], bot_user_key: str, student_name: str, class_name: str
 ) -> bool:
@@ -449,6 +459,22 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
             return
 
         student_name, class_name = mapped
+        sheet_data = (
+            sheets_service.spreadsheets()
+            .values()
+            .get(spreadsheetId=SPREADSHEET_ID, range="반별 학생기록!A1:AZ100")
+            .execute()
+            .get("values", [])
+        )
+        students = list_students(sheet_data)
+        if has_left_class(students, student_name, class_name):
+            await send_callback(
+                callback_url,
+                f"{student_name} 학생은 이제 {class_name} 명단에 없어요.\n반이 바뀌었다면 [학생 등록]을 눌러 다시 등록한 뒤 사진을 한 번 더 보내 주세요.",
+                registered=False,
+            )
+            return
+
         image_urls = extract_image_urls(payload)
         if not image_urls:
             await send_callback(
@@ -480,15 +506,7 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
         memo = analysis.get("memo", "")
 
         # 3) '반별 학생기록' 탭에서 해당 반 블록 & 가장 가까운 이전/당일 날짜 열 찾기
-        sheet_data = (
-            sheets_service.spreadsheets()
-            .values()
-            .get(spreadsheetId=SPREADSHEET_ID, range="반별 학생기록!A1:AZ100")
-            .execute()
-            .get("values", [])
-        )
-
-        classes = classes_of_student(list_students(sheet_data), student_name, class_name)
+        classes = classes_of_student(students, student_name, class_name)
         needs_class = len(classes) > 1
 
         # 두 반에 다니는 학생은 반을 고른 뒤에 표시합니다. (/skill/choose-class)
@@ -595,9 +613,20 @@ async def skill_register(request: Request):
 
     sheets_service, _ = get_google_services()
 
+    sheet_data = (
+        sheets_service.spreadsheets()
+        .values()
+        .get(spreadsheetId=SPREADSHEET_ID, range="반별 학생기록!A1:C100")
+        .execute()
+        .get("values", [])
+    )
+
+    students = list_students(sheet_data)
+
     # 이미 등록된 학생이면 중복 등록을 막고 '과제 제출', '오답 제출' 버튼만 표시
+    # 반이 바뀌어 예전 반 명단에 없으면 다시 등록할 수 있습니다.
     existing = get_mapped_student(sheets_service, bot_user_key)
-    if existing:
+    if existing and not has_left_class(students, *existing):
         existing_name, existing_class = existing
         return kakao_simple_text(
             f"이미 {existing_name} 학생({existing_class})으로 등록되어 있습니다!\n아래 [과제 제출] 또는 [오답 제출]을 이용해 주세요.",
@@ -618,15 +647,6 @@ async def skill_register(request: Request):
             registered=False,
         )
 
-    sheet_data = (
-        sheets_service.spreadsheets()
-        .values()
-        .get(spreadsheetId=SPREADSHEET_ID, range="반별 학생기록!A1:C100")
-        .execute()
-        .get("values", [])
-    )
-
-    students = list_students(sheet_data)
     if chosen.get("student_name"):
         candidates = [
             s for s in students if s["name"] == raw_name and s["class_name"] == raw_class
@@ -660,12 +680,25 @@ async def skill_register(request: Request):
         )
 
     now_str = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
-    sheets_service.spreadsheets().values().append(
-        spreadsheetId=SPREADSHEET_ID,
-        range="챗봇_학생매핑!A:D",
-        valueInputOption="USER_ENTERED",
-        body={"values": [[bot_user_key, found_name, found_class, now_str]]},
-    ).execute()
+    mapping_row = [bot_user_key, found_name, found_class, now_str]
+    old_idx = next(
+        (i for i, row in enumerate(mapping_rows) if row and row[0].strip() == bot_user_key), None
+    )
+    if old_idx is not None:
+        # 다시 등록: 예전 반 등록 줄을 새 반으로 바꿉니다.
+        sheets_service.spreadsheets().values().update(
+            spreadsheetId=SPREADSHEET_ID,
+            range=f"챗봇_학생매핑!A{old_idx + 2}:D{old_idx + 2}",
+            valueInputOption="USER_ENTERED",
+            body={"values": [mapping_row]},
+        ).execute()
+    else:
+        sheets_service.spreadsheets().values().append(
+            spreadsheetId=SPREADSHEET_ID,
+            range="챗봇_학생매핑!A:D",
+            valueInputOption="USER_ENTERED",
+            body={"values": [mapping_row]},
+        ).execute()
 
     return kakao_simple_text(
         f"{found_name} 학생({found_class}) 등록이 완료되었습니다!\n이제 [과제 제출] 또는 [오답 제출]을 이용해 사진을 보내주세요.",
