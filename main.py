@@ -55,6 +55,9 @@ UNREGISTERED_QUICK_REPLIES = [
     {"label": "오답 제출", "action": "message", "messageText": "오답 제출"},
 ]
 
+# 이름을 묻는 중에 눌린 메뉴 버튼 (이름으로 보지 않고 등록을 멈춥니다)
+MENU_WORDS = {"취소", "취소하기", "학생 등록", "과제 제출", "오답 제출"}
+
 
 def images_to_pdf_bytes(image_bytes_list: List[Tuple[bytes, str]]) -> bytes:
     """여러 장의 이미지를 방향 보정 후 하나의 PDF 파일(bytes)로 합칩니다."""
@@ -644,6 +647,12 @@ async def skill_register(request: Request):
     if not raw_name:
         return kakao_simple_text(
             "본인 이름을 입력해 주세요. (예: 김민서)",
+            registered=False,
+        )
+
+    if raw_name in MENU_WORDS:
+        return kakao_simple_text(
+            "학생 등록을 멈췄어요. 원하는 버튼을 다시 눌러 주세요.",
             registered=False,
         )
 
