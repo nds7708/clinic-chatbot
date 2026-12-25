@@ -31,6 +31,12 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GOOGLE_CREDENTIALS_JSON = os.environ.get("GOOGLE_CREDENTIALS_JSON", "")
 GOOGLE_CREDENTIALS_FILE = os.environ.get("GOOGLE_CREDENTIALS_FILE", "service_account.json")
 
+# 동명이인 버튼을 눌렀을 때 실행되는 카카오 챗봇 '학생 선택' 블록 ID
+SELECT_STUDENT_BLOCK_ID = os.environ.get("SELECT_STUDENT_BLOCK_ID", "6b2eb853dcf050c9de9ca70e")
+# 두 반에 다니는 학생이 어느 반 제출인지 고를 때 실행되는 '반 선택' 블록 ID
+SELECT_CLASS_BLOCK_ID = os.environ.get("SELECT_CLASS_BLOCK_ID", "6b2eb8e5c948d2d13bdaba26")
+CLASS_PENDING = "반 선택 대기"
+
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive.file",
@@ -121,6 +127,156 @@ def parse_header_date(text: str, today: datetime) -> Optional[datetime.date]:
     return None
 
 
+def normalize_name(name: str) -> str:
+    """띄어쓰기와 영문 대소문자 차이를 없앤 이름을 돌려줍니다."""
+    return re.sub(r"\s+", "", name or "").upper()
+
+
+def base_name(name: str) -> str:
+    """동명이인 구분용으로 이름 끝에 붙은 영문자를 뺀 이름을 돌려줍니다. (김규리T → 김규리)"""
+    normalized = normalize_name(name)
+    return re.sub(r"[A-Z]+$", "", normalized) or normalized
+
+
+def list_students(rows: List[List[str]]) -> List[Dict[str, str]]:
+    """'반별 학생기록' 탭(A~C열)에서 학생 목록(name, class_name, school)을 위에서부터 읽습니다."""
+    students: List[Dict[str, str]] = []
+    current_class = ""
+    for row in rows:
+        cells = [str(c).strip() for c in row] + ["", "", ""]
+        col_a, col_b, col_c = cells[:3]
+        if col_a and col_a != "순번" and not col_a.isdigit():
+            current_class = col_a
+            continue
+        if not col_a.isdigit() or not col_b or not current_class:
+            continue
+        students.append({"name": col_b, "class_name": current_class, "school": col_c})
+    return students
+
+
+def find_candidates(
+    students: List[Dict[str, str]], typed_name: str, class_name: Optional[str] = None
+) -> List[Dict[str, str]]:
+    """입력한 이름에 해당하는 학생을 찾습니다.
+
+    영문자까지 입력하면 그 학생만, 이름만 입력하면 끝 영문자를 뺀 이름이 같은 학생을 모두 찾습니다.
+    같은 학생이 여러 반에 있으면(이름·학교가 같으면) 먼저 나오는 반 하나만 남깁니다.
+    """
+    typed = normalize_name(typed_name)
+    if not typed:
+        return []
+    has_suffix = base_name(typed) != typed
+    found: Dict[Tuple[str, str], Dict[str, str]] = {}
+    for student in students:
+        if class_name and student["class_name"] != class_name:
+            continue
+        name = student["name"]
+        if (normalize_name(name) if has_suffix else base_name(name)) != typed:
+            continue
+        found.setdefault((normalize_name(name), student["school"]), student)
+    return list(found.values())
+
+
+def kakao_choose_student(typed_name: str, candidates: List[Dict[str, str]]) -> Dict[str, Any]:
+    """동명이인일 때 학교·반 버튼으로 본인을 고르게 합니다."""
+    labels = [f"{c['school']} {c['class_name']}".strip() for c in candidates]
+    replies = []
+    for candidate, label in zip(candidates, labels):
+        if labels.count(label) > 1:
+            label = f"{label} {candidate['name']}"
+        if len(label) > 14:  # 카카오 버튼 글자 수 제한
+            label = f"{candidate['class_name']} {candidate['name']}"[:14]
+        replies.append(
+            {
+                "label": label,
+                "action": "block",
+                "blockId": SELECT_STUDENT_BLOCK_ID,
+                "messageText": label,
+                "extra": {
+                    "student_name": candidate["name"],
+                    "class_name": candidate["class_name"],
+                },
+            }
+        )
+    return {
+        "version": "2.0",
+        "template": {
+            "outputs": [
+                {
+                    "simpleText": {
+                        "text": f"'{typed_name}' 이름이 {len(candidates)}명 있어요.\n아래에서 본인의 학교와 반을 골라 주세요."
+                    }
+                }
+            ],
+            "quickReplies": replies[:10],
+        },
+    }
+
+
+def classes_of_student(
+    students: List[Dict[str, str]], student_name: str, class_name: str
+) -> List[str]:
+    """등록된 학생이 다니는 반을 모두 찾습니다. 이름과 학교가 모두 같아야 같은 학생으로 봅니다."""
+    school = next(
+        (s["school"] for s in students if s["name"] == student_name and s["class_name"] == class_name),
+        None,
+    )
+    if school is None:
+        return []
+    classes = [s["class_name"] for s in students if s["name"] == student_name and s["school"] == school]
+    return list(dict.fromkeys(classes))
+
+
+def is_name_taken(
+    mapping_rows: List[List[str]], bot_user_key: str, student_name: str, class_name: str
+) -> bool:
+    """다른 카카오톡 사용자가 이미 이 학생으로 등록했는지 확인합니다.
+
+    한 사용자에게 줄이 여러 개면 get_mapped_student와 같이 첫 줄만 실제 등록으로 봅니다.
+    """
+    first_rows: Dict[str, Tuple[str, str]] = {}
+    for row in mapping_rows:
+        if len(row) >= 3 and row[0].strip():
+            first_rows.setdefault(row[0].strip(), (row[1].strip(), row[2].strip()))
+    return any(
+        key != bot_user_key and mapped == (student_name, class_name)
+        for key, mapped in first_rows.items()
+    )
+
+
+def kakao_choose_class(
+    student_name: str, category: str, status_mark: str, submitted_at: str, classes: List[str]
+) -> Dict[str, Any]:
+    """두 반에 다니는 학생에게 어느 반 제출인지 버튼으로 묻습니다."""
+    return {
+        "version": "2.0",
+        "template": {
+            "outputs": [
+                {
+                    "simpleText": {
+                        "text": f"{student_name} 학생, 사진을 받았어요.\n어느 반 {category}인지 골라야 제출이 완료돼요!"
+                    }
+                }
+            ],
+            "quickReplies": [
+                {
+                    "label": name[:14],
+                    "action": "block",
+                    "blockId": SELECT_CLASS_BLOCK_ID,
+                    "messageText": name,
+                    "extra": {
+                        "class_name": name,
+                        "category": category,
+                        "status": status_mark,
+                        "submitted_at": submitted_at,
+                    },
+                }
+                for name in classes[:10]
+            ],
+        },
+    }
+
+
 def kakao_simple_text(text: str, registered: bool = True) -> Dict[str, Any]:
     return {
         "version": "2.0",
@@ -131,32 +287,17 @@ def kakao_simple_text(text: str, registered: bool = True) -> Dict[str, Any]:
     }
 
 
-async def send_callback(callback_url: str, text: str, registered: bool = True) -> None:
-    """카카오 오픈빌더 callbackUrl로 최종 응답 메시지를 비동기 전송합니다."""
+async def post_callback(callback_url: str, body: Dict[str, Any]) -> None:
+    """카카오 오픈빌더 callbackUrl로 최종 응답을 비동기 전송합니다."""
     if not callback_url:
         return
     async with httpx.AsyncClient(timeout=10.0) as client:
-        await client.post(callback_url, json=kakao_simple_text(text, registered=registered))
+        await client.post(callback_url, json=body)
 
 
-def find_student_in_records(
-    rows: List[List[str]], student_name: str, class_name: Optional[str] = None
-) -> Optional[Tuple[str, int]]:
-    """'반별 학생기록' 탭(위아래 2개 반 배치)에서 학생의 (반 이름, 0-based 행 인덱스)를 찾습니다."""
-    current_class = ""
-    for r_idx, row in enumerate(rows):
-        col_a = row[0].strip() if len(row) > 0 else ""
-        col_b = row[1].strip() if len(row) > 1 else ""
-
-        # A열에 '순번'이 아닌 반 이름(예: 홍천2반, SB3반)이 있으면 현재 반 갱신
-        if col_a and col_a != "순번" and not col_a.isdigit():
-            current_class = col_a
-            continue
-
-        if col_b == student_name:
-            if not class_name or current_class == class_name:
-                return current_class, r_idx
-    return None
+async def send_callback(callback_url: str, text: str, registered: bool = True) -> None:
+    """최종 응답 메시지를 글로 보냅니다."""
+    await post_callback(callback_url, kakao_simple_text(text, registered=registered))
 
 
 def get_mapped_student(sheets_service, bot_user_key: str) -> Optional[Tuple[str, str]]:
@@ -233,6 +374,61 @@ def analyze_submission_with_gemini(
         return {"category": fallback_cat, "status": "O", "memo": "자동 접수 완료"}
 
 
+def mark_submission(
+    sheets_service,
+    sheet_data: List[List[str]],
+    class_name: str,
+    student_name: str,
+    category: str,
+    status_mark: str,
+    now_kst: datetime,
+) -> Tuple[Optional[Any], str]:
+    """'반별 학생기록'의 해당 반, 가장 가까운 이전/당일 날짜 칸에 표시하고 (날짜, 날짜 글자)를 돌려줍니다."""
+    class_header_row_idx = None
+    student_row_idx = None
+    for r_idx, row in enumerate(sheet_data):
+        col_a = row[0].strip() if len(row) > 0 else ""
+        col_b = row[1].strip() if len(row) > 1 else ""
+        if col_a == class_name:
+            class_header_row_idx = r_idx
+        elif class_header_row_idx is not None and col_a and col_a != "순번" and not col_a.isdigit():
+            # 다른 반 블록이 시작되면 중단
+            break
+        if class_header_row_idx is not None and col_b == student_name:
+            student_row_idx = r_idx
+            break
+
+    matched_date_label = ""
+    best_date = None
+    if class_header_row_idx is not None and student_row_idx is not None:
+        date_row = sheet_data[class_header_row_idx]
+        best_col = None
+
+        today_date = now_kst.date()
+
+        for c_idx in range(3, len(date_row)):
+            cell_val = date_row[c_idx].strip()
+            parsed = parse_header_date(cell_val, now_kst)
+            if parsed and parsed <= today_date:
+                if best_date is None or parsed >= best_date:
+                    best_date = parsed
+                    best_col = c_idx
+                    matched_date_label = cell_val
+
+        if best_col is not None:
+            # 날짜 블록 구조: [점수(best_col), 오답(best_col+1), 과제(best_col+2)]
+            target_col_idx = best_col + (1 if category == "오답" else 2)
+            target_cell = f"반별 학생기록!{col_idx_to_letter(target_col_idx)}{student_row_idx + 1}"
+            sheets_service.spreadsheets().values().update(
+                spreadsheetId=SPREADSHEET_ID,
+                range=target_cell,
+                valueInputOption="USER_ENTERED",
+                body={"values": [[status_mark]]},
+            ).execute()
+
+    return best_date, matched_date_label
+
+
 async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> None:
     """5초 콜백 백그라운드 작업: 이미지 저장 → Gemini 분석 → 시트 체크 → 로그 기록 → 콜백 응답"""
     user_req = payload.get("userRequest") or {}
@@ -292,47 +488,15 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
             .get("values", [])
         )
 
-        class_header_row_idx = None
-        student_row_idx = None
-        for r_idx, row in enumerate(sheet_data):
-            col_a = row[0].strip() if len(row) > 0 else ""
-            col_b = row[1].strip() if len(row) > 1 else ""
-            if col_a == class_name:
-                class_header_row_idx = r_idx
-            elif class_header_row_idx is not None and col_a and col_a != "순번" and not col_a.isdigit():
-                # 다른 반 블록이 시작되면 중단
-                break
-            if class_header_row_idx is not None and col_b == student_name:
-                student_row_idx = r_idx
-                break
+        classes = classes_of_student(list_students(sheet_data), student_name, class_name)
+        needs_class = len(classes) > 1
 
-        matched_date_label = ""
-        best_date = None
-        if class_header_row_idx is not None and student_row_idx is not None:
-            date_row = sheet_data[class_header_row_idx]
-            best_col = None
-
-            today_date = now_kst.date()
-
-            for c_idx in range(3, len(date_row)):
-                cell_val = date_row[c_idx].strip()
-                parsed = parse_header_date(cell_val, now_kst)
-                if parsed and parsed <= today_date:
-                    if best_date is None or parsed >= best_date:
-                        best_date = parsed
-                        best_col = c_idx
-                        matched_date_label = cell_val
-
-            if best_col is not None:
-                # 날짜 블록 구조: [점수(best_col), 오답(best_col+1), 과제(best_col+2)]
-                target_col_idx = best_col + (1 if category == "오답" else 2)
-                target_cell = f"반별 학생기록!{col_idx_to_letter(target_col_idx)}{student_row_idx + 1}"
-                sheets_service.spreadsheets().values().update(
-                    spreadsheetId=SPREADSHEET_ID,
-                    range=target_cell,
-                    valueInputOption="USER_ENTERED",
-                    body={"values": [[status_mark]]},
-                ).execute()
+        # 두 반에 다니는 학생은 반을 고른 뒤에 표시합니다. (/skill/choose-class)
+        best_date, matched_date_label = None, ""
+        if not needs_class:
+            best_date, matched_date_label = mark_submission(
+                sheets_service, sheet_data, class_name, student_name, category, status_mark, now_kst
+            )
 
         # 3-1) 여러 장의 사진을 하나의 PDF로 합쳐 Google Drive 업로드 (예: "12월 13일 남동성 학생 오답.pdf")
         target_date = best_date if best_date is not None else now_kst.date()
@@ -379,12 +543,13 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
                     drive_links.append("드라이브 저장 제한(서비스계정 용량)")
 
         # 4) '챗봇_제출로그' 탭에 기록 추가
+        submitted_at = now_kst.strftime("%Y-%m-%d %H:%M:%S")
         log_row = [
-            now_kst.strftime("%Y-%m-%d %H:%M:%S"),
+            submitted_at,
             student_name,
-            class_name,
+            CLASS_PENDING if needs_class else class_name,
             category,
-            matched_date_label or "미매칭",
+            matched_date_label or ("" if needs_class else "미매칭"),
             ", ".join(drive_links),
             memo,
         ]
@@ -394,6 +559,13 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
             valueInputOption="USER_ENTERED",
             body={"values": [log_row]},
         ).execute()
+
+        if needs_class:
+            await post_callback(
+                callback_url,
+                kakao_choose_class(student_name, category, status_mark, submitted_at, classes),
+            )
+            return
 
         await send_callback(
             callback_url,
@@ -412,11 +584,14 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
 
 @app.post("/skill/register")
 async def skill_register(request: Request):
-    """학생 최초 등록: 이름(또는 이름+반)으로 '반별 학생기록'에서 학생을 찾아 매핑합니다."""
+    """학생 최초 등록: 이름으로 '반별 학생기록'에서 학생을 찾고, 동명이인이면 본인을 고르게 한 뒤 매핑합니다."""
     payload = await request.json()
     user_req = payload.get("userRequest") or {}
     bot_user_key = (user_req.get("user") or {}).get("id") or ""
-    action_params = (payload.get("action") or {}).get("params") or {}
+    action = payload.get("action") or {}
+    action_params = action.get("params") or {}
+    # 동명이인 버튼으로 고른 학생 정보
+    chosen = action.get("clientExtra") or {}
 
     sheets_service, _ = get_google_services()
 
@@ -430,45 +605,134 @@ async def skill_register(request: Request):
         )
 
     raw_name = (
-        action_params.get("student_name")
+        chosen.get("student_name")
+        or action_params.get("student_name")
         or user_req.get("utterance")
         or ""
     ).strip()
-    raw_class = (action_params.get("class_name") or "").strip() or None
+    raw_class = (chosen.get("class_name") or action_params.get("class_name") or "").strip() or None
 
     if not raw_name:
         return kakao_simple_text(
-            "시트에 등록된 본인 이름(예: 김민서EH)을 정확히 입력해 주세요.",
+            "본인 이름을 입력해 주세요. (예: 김민서)",
             registered=False,
         )
 
     sheet_data = (
         sheets_service.spreadsheets()
         .values()
-        .get(spreadsheetId=SPREADSHEET_ID, range="반별 학생기록!A1:B100")
+        .get(spreadsheetId=SPREADSHEET_ID, range="반별 학생기록!A1:C100")
         .execute()
         .get("values", [])
     )
 
-    found = find_student_in_records(sheet_data, raw_name, raw_class)
-    if not found:
+    students = list_students(sheet_data)
+    if chosen.get("student_name"):
+        candidates = [
+            s for s in students if s["name"] == raw_name and s["class_name"] == raw_class
+        ][:1]
+    else:
+        candidates = find_candidates(students, raw_name, raw_class)
+
+    if not candidates:
         return kakao_simple_text(
-            f"'{raw_name}' 학생을 명단에서 찾지 못했습니다.\n시트에 적힌 정확한 이름(예: 김민서EH)으로 다시 입력해 주세요.",
+            f"'{raw_name}' 학생을 명단에서 찾지 못했습니다.\n이름을 다시 확인하고 [학생 등록]을 눌러 입력해 주세요.",
+            registered=False,
+        )
+    if len(candidates) > 1:
+        return kakao_choose_student(raw_name, candidates)
+
+    # 기록은 학생이 친 이름이 아니라 명단에 있는 이름(예: 김규리T)으로 남깁니다.
+    found_name = candidates[0]["name"]
+    found_class = candidates[0]["class_name"]
+
+    mapping_rows = (
+        sheets_service.spreadsheets()
+        .values()
+        .get(spreadsheetId=SPREADSHEET_ID, range="챗봇_학생매핑!A2:C")
+        .execute()
+        .get("values", [])
+    )
+    if is_name_taken(mapping_rows, bot_user_key, found_name, found_class):
+        return kakao_simple_text(
+            f"{found_name} 학생({found_class})은 이미 다른 카카오톡으로 등록되어 있어요.\n본인이 맞다면 선생님께 문의해 주세요.",
             registered=False,
         )
 
-    found_class, _ = found
     now_str = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
     sheets_service.spreadsheets().values().append(
         spreadsheetId=SPREADSHEET_ID,
         range="챗봇_학생매핑!A:D",
         valueInputOption="USER_ENTERED",
-        body={"values": [[bot_user_key, raw_name, found_class, now_str]]},
+        body={"values": [[bot_user_key, found_name, found_class, now_str]]},
     ).execute()
 
     return kakao_simple_text(
-        f"{raw_name} 학생({found_class}) 등록이 완료되었습니다!\n이제 [과제 제출] 또는 [오답 제출]을 이용해 사진을 보내주세요.",
+        f"{found_name} 학생({found_class}) 등록이 완료되었습니다!\n이제 [과제 제출] 또는 [오답 제출]을 이용해 사진을 보내주세요.",
         registered=True,
+    )
+
+
+@app.post("/skill/choose-class")
+async def skill_choose_class(request: Request):
+    """두 반에 다니는 학생이 고른 반의 칸에 제출을 표시하고 제출 로그의 반을 채웁니다."""
+    payload = await request.json()
+    bot_user_key = ((payload.get("userRequest") or {}).get("user") or {}).get("id") or ""
+    chosen = (payload.get("action") or {}).get("clientExtra") or {}
+    class_name = chosen.get("class_name") or ""
+    submitted_at = chosen.get("submitted_at") or ""
+    category = "오답" if chosen.get("category") == "오답" else "과제"
+    status_mark = "X" if chosen.get("status") == "X" else "O"
+
+    sheets_service, _ = get_google_services()
+    values = sheets_service.spreadsheets().values()
+    mapped = get_mapped_student(sheets_service, bot_user_key)
+    if not mapped:
+        return kakao_simple_text("아직 학생 등록이 되어 있지 않아요.\n[학생 등록] 버튼을 눌러 주세요!", registered=False)
+    student_name, registered_class = mapped
+
+    sheet_data = (
+        values.get(spreadsheetId=SPREADSHEET_ID, range="반별 학생기록!A1:AZ100").execute().get("values", [])
+    )
+    log_rows = values.get(spreadsheetId=SPREADSHEET_ID, range="챗봇_제출로그!A1:G").execute().get("values", [])
+
+    # 시트가 시각을 '4:28:39'처럼 바꿔 적으므로 숫자끼리 비교합니다.
+    wanted = [int(n) for n in re.findall(r"\d+", submitted_at)]
+    log_idx = next(
+        (
+            i
+            for i in range(len(log_rows) - 1, -1, -1)
+            if len(log_rows[i]) >= 4
+            and wanted
+            and [int(n) for n in re.findall(r"\d+", log_rows[i][0])] == wanted
+            and log_rows[i][1].strip() == student_name
+        ),
+        None,
+    )
+    if log_idx is None or class_name not in classes_of_student(
+        list_students(sheet_data), student_name, registered_class
+    ):
+        return kakao_simple_text("제출 내용을 찾지 못했어요. 사진을 다시 제출해 주세요.")
+
+    logged_class = log_rows[log_idx][2].strip()
+    if logged_class != CLASS_PENDING:
+        return kakao_simple_text(
+            f"이미 {logged_class}으로 제출했어요.\n반을 잘못 골랐다면 선생님께 알려 주세요."
+        )
+
+    submitted_kst = datetime.strptime(submitted_at, "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
+    _, matched_date_label = mark_submission(
+        sheets_service, sheet_data, class_name, student_name, category, status_mark, submitted_kst
+    )
+    values.update(
+        spreadsheetId=SPREADSHEET_ID,
+        range=f"챗봇_제출로그!C{log_idx + 1}:E{log_idx + 1}",
+        valueInputOption="USER_ENTERED",
+        body={"values": [[class_name, category, matched_date_label or "미매칭"]]},
+    ).execute()
+
+    return kakao_simple_text(
+        f"{student_name} 학생({class_name}), [{category}] 제출이 완료되었습니다! 수고했어요."
     )
 
 
