@@ -602,7 +602,7 @@ async def process_submission_task(payload: Dict[str, Any], hint_type: str) -> No
 
 @app.post("/skill/register")
 async def skill_register(request: Request):
-    """학생 최초 등록: 이름으로 '반별 학생기록'에서 학생을 찾고, 동명이인이면 본인을 고르게 한 뒤 매핑합니다."""
+    """학생 최초 등록: 이름으로 '반별 학생기록'에서 학생을 찾고, 동명이인이면 본인을 고르게 한 뒤 매핑합니다. 반이 바뀐 학생은 다시 등록할 수 있습니다."""
     payload = await request.json()
     user_req = payload.get("userRequest") or {}
     bot_user_key = (user_req.get("user") or {}).get("id") or ""
